@@ -1727,8 +1727,8 @@ async def tasks_quota_pause(interaction: discord.Interaction):
 
     state = "paused" if paused else "re-enabled"
     detail = (
-        "The automatic weekly report, strikes, and reset will be skipped while it is paused. "
-        "Task and time progress will continue to be recorded."
+        "The automatic weekly recap will still be sent, but strikes and the weekly reset "
+        "will be skipped while it is paused. Task and time progress will continue to be recorded."
         if paused
         else "The automatic weekly report, quota enforcement, and reset are active again."
     )
@@ -2378,9 +2378,7 @@ async def check_weekly_tasks():
     if utcnow().weekday() != 6:
         return
 
-    if await is_quota_paused():
-        print("Weekly quota check skipped: quota is paused.")
-        return
+    quota_paused = await is_quota_paused()
 
     wk = week_key()
     now = utcnow()
@@ -2492,7 +2490,11 @@ async def check_weekly_tasks():
     summary += f"**❌ Below Quota ({len(not_met)}):**\n{fmt_not_met(not_met)}\n\n"
     summary += f"**🚫 0 Activity ({len(zero)}):**\n{fmt_zero(zero)}\n\n"
     summary += "*Robux totals and task counts are calculated from weekly log entries. Recruitment +200 promotion bonuses must be manually verified by management.*\n\n"
-    summary += "Weekly counts will now be reset."
+    summary += (
+        "Quota is paused, so no strikes will be issued and weekly counts will not be reset."
+        if quota_paused
+        else "Weekly counts will now be reset."
+    )
 
     await send_long_embed(
         target=announcement_channel,
@@ -2502,15 +2504,18 @@ async def check_weekly_tasks():
         footer_text=None
     )
 
-    for member, _tasks, _mins, _robux, _breakdown, progress in not_met:
-        await issue_strike(member, f"Failed weekly quota ({progress})", set_by=None, auto=True)
-    for member, _robux, progress in zero:
-        await issue_strike(member, f"Failed weekly quota ({progress})", set_by=None, auto=True)
+    if quota_paused:
+        print("Weekly recap sent; quota enforcement and reset skipped because quota is paused.")
+    else:
+        for member, _tasks, _mins, _robux, _breakdown, progress in not_met:
+            await issue_strike(member, f"Failed weekly quota ({progress})", set_by=None, auto=True)
+        for member, _robux, progress in zero:
+            await issue_strike(member, f"Failed weekly quota ({progress})", set_by=None, auto=True)
 
-    # Reset weekly tables
-    async with bot.db_pool.acquire() as conn:
-        await conn.execute("TRUNCATE TABLE weekly_tasks, weekly_task_logs, roblox_time, roblox_sessions")
-    print("Weekly tasks and time checked and reset.")
+        # Reset weekly tables only when quota enforcement is active.
+        async with bot.db_pool.acquire() as conn:
+            await conn.execute("TRUNCATE TABLE weekly_tasks, weekly_task_logs, roblox_time, roblox_sessions")
+        print("Weekly tasks and time checked and reset.")
 
 # ---------- Orientation reminder loop ----------
 @tasks.loop(minutes=30)
