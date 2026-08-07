@@ -121,27 +121,30 @@ TASK_ROBUX_PAYOUTS = {
     "Department of Medical Sciences Recruitment": 5,  # +200 bonus is manually verified by management
 }
 
-PROMOTION_TASK_ALIASES = {
-    "associate_checkup": {
-        "checkup",
-        "check up",
-        "check-up",
-        "anomaly checkup",
-        "anomaly check up",
-        "anomaly check-up",
-        "supervised checkup",
-        "supervised check up",
-        "supervised check-up",
-    },
-    "anomaly_test": {"anomaly test"},
-    "interview": {"interview"},
-    "pharmacy_counter_duty": {"pharmacy", "pharmacy counter duty"},
-    "anomaly_checkup": {"anomaly checkup"},
-    "specimen_testing": {"specimen testing"},
-    "surgery": {"surgery"},
-}
+ASSOCIATES_DEGREE_ROLE_ID = getenv_int("ASSOCIATES_DEGREE_ROLE_ID", 1535073641161826397)
+BACHELORS_DEGREE_ROLE_ID = getenv_int("BACHELORS_DEGREE_ROLE_ID", 1535073639047626772)
+MASTERS_DEGREE_ROLE_ID = getenv_int("MASTERS_DEGREE_ROLE_ID", 1535073637063860315)
 
-PROMOTION_RANK_ORDER = ["Associate", "Assistant Researcher", "Researcher", "Practitioner", "Research Advisor"]
+# Lowest to highest. Promotions above Tenured Researcher are hand-selected and
+# deliberately excluded from PROMOTION_REQUIREMENTS.
+PROMOTION_RANK_ORDER = [
+    "Student",
+    "Research Assistant",
+    "Associate Researcher",
+    "Researcher",
+    "Tenured Researcher",
+    "Chief Researcher",
+    "Board of Research",
+    "Director",
+    "Overseer",
+]
+
+PROMOTION_REQUIREMENTS = {
+    "Student": ("Research Assistant", 2, 10, ASSOCIATES_DEGREE_ROLE_ID, "Associates Degree"),
+    "Research Assistant": ("Associate Researcher", 4, 20, None, None),
+    "Associate Researcher": ("Researcher", 7, 30, BACHELORS_DEGREE_ROLE_ID, "Bachelors Degree"),
+    "Researcher": ("Tenured Researcher", 7, 40, MASTERS_DEGREE_ROLE_ID, "Masters Degree"),
+}
 
 def utcnow():
     return datetime.datetime.now(datetime.timezone.utc)
@@ -2594,44 +2597,47 @@ def _normalize_label(value: str | None) -> str:
     return " ".join((value or "").replace("-", " ").split()).strip().casefold()
 
 
-async def _count_matching_tasks(conn: asyncpg.Connection, member_id: int, labels: set[str]) -> int:
-    rows = await conn.fetch("SELECT COALESCE(NULLIF(task_type, ''), task) AS ttype FROM task_logs WHERE member_id = $1", member_id)
-    return sum(1 for r in rows if _normalize_label(r["ttype"]) in labels)
-
-
 async def evaluate_promotion(member: discord.Member) -> tuple[str | None, str]:
+    """Return the member's next automatic promotion when all requirements are met.
+
+    A task logged after the current rank was assigned is one promotion point.
+    Using ``member_ranks.set_at`` as the lower bound resets both points and rank
+    tenure whenever /rank or the Auto-Rank button promotes the member.
+    """
+    current_rank = await bot.resolve_member_rank(member)
+    normalized_ranks = {_normalize_label(rank): rank for rank in PROMOTION_RANK_ORDER}
+    current_rank = normalized_ranks.get(_normalize_label(current_rank), current_rank)
+    requirement = PROMOTION_REQUIREMENTS.get(current_rank)
+    if not requirement:
+        return None, ""
+
+    target_rank, required_days, required_points, degree_role_id, degree_name = requirement
     now = utcnow()
     async with bot.db_pool.acquire() as conn:
-        orientation_row = await conn.fetchrow(
-            "SELECT assigned_at, passed, passed_at FROM orientations WHERE discord_id=$1",
-            member.id
+        rank_started_at = await conn.fetchval(
+            "SELECT set_at FROM member_ranks WHERE discord_id=$1",
+            member.id,
         )
-        assigned_at = orientation_row["assigned_at"] if orientation_row else None
-        passed_orientation = (orientation_row["passed"] if orientation_row else False) or False
-        passed_at = orientation_row["passed_at"] if orientation_row else None
-        total_tasks = await conn.fetchval("SELECT COUNT(*) FROM task_logs WHERE member_id=$1", member.id) or 0
-        strikes_30 = await conn.fetchval("SELECT COUNT(*) FROM strikes WHERE member_id=$1 AND issued_at >= $2", member.id, now - datetime.timedelta(days=30)) or 0
-        strikes_60 = await conn.fetchval("SELECT COUNT(*) FROM strikes WHERE member_id=$1 AND issued_at >= $2", member.id, now - datetime.timedelta(days=60)) or 0
-        week_rows = await conn.fetch("SELECT DISTINCT to_char(timestamp, 'IYYY-IW') AS week FROM task_logs WHERE member_id=$1", member.id)
-        weeks_active = len([r["week"] for r in week_rows if r["week"]])
-        assoc_req_count = await _count_matching_tasks(conn, member.id, PROMOTION_TASK_ALIASES["associate_checkup"])
-        anomaly_test_count = await _count_matching_tasks(conn, member.id, PROMOTION_TASK_ALIASES["anomaly_test"])
-        interview_count = await _count_matching_tasks(conn, member.id, PROMOTION_TASK_ALIASES["interview"])
-        pharmacy_count = await _count_matching_tasks(conn, member.id, PROMOTION_TASK_ALIASES["pharmacy_counter_duty"])
-        anomaly_checkup_count = await _count_matching_tasks(conn, member.id, PROMOTION_TASK_ALIASES["anomaly_checkup"])
-        specimen_count = await _count_matching_tasks(conn, member.id, PROMOTION_TASK_ALIASES["specimen_testing"])
-        surgery_count = await _count_matching_tasks(conn, member.id, PROMOTION_TASK_ALIASES["surgery"])
-    start_dt = assigned_at or member.joined_at or passed_at
-    days_in_dept = (now - start_dt).days if start_dt else 0
-    if weeks_active >= 16 and days_in_dept >= 120 and strikes_60 == 0:
-        return "Research Advisor", "16+ active weeks, 120+ days in department, and no disciplinary action in the last 60 days."
-    if specimen_count >= 1 and surgery_count >= 1 and total_tasks >= 25 and days_in_dept >= 42 and strikes_30 == 0:
-        return "Practitioner", "Specimen Testing + Surgery complete, 25+ total tasks, 42+ days in department, and no strikes in the last 30 days."
-    if anomaly_test_count >= 1 and interview_count >= 1 and pharmacy_count >= 1 and anomaly_checkup_count >= 1 and weeks_active >= 2 and days_in_dept >= 14:
-        return "Researcher", "Completed Anomaly Test, Interview, Pharmacy Counter Duty, and Anomaly Check-Up with 2+ active weeks and 14+ days in department."
-    if passed_orientation and assoc_req_count >= 1:
-        return "Assistant Researcher", "Passed orientation and completed at least one supervised/check-up task."
-    return None, ""
+        # A legacy member may not have a member_ranks row. In that case their
+        # server join date is the best available start for their current rank.
+        rank_started_at = rank_started_at or member.joined_at
+        if not rank_started_at:
+            return None, ""
+        points = await conn.fetchval(
+            "SELECT COUNT(*) FROM task_logs WHERE member_id=$1 AND timestamp >= $2",
+            member.id,
+            rank_started_at,
+        ) or 0
+
+    days_at_rank = (now - rank_started_at).days
+    has_degree = degree_role_id is None or any(role.id == degree_role_id for role in member.roles)
+    if days_at_rank < required_days or points < required_points or not has_degree:
+        return None, ""
+
+    details = [f"{required_days}+ days as **{current_rank}**", f"{required_points}+ promotion points"]
+    if degree_name:
+        details.append(f"the **{degree_name}** role")
+    return target_rank, ", ".join(details) + "."
 
 
 class PromotionAlertView(discord.ui.View):
@@ -2683,6 +2689,8 @@ async def maybe_send_promotion_alert(member: discord.Member):
     if not target_rank:
         return
     current_rank = await bot.resolve_member_rank(member)
+    normalized_ranks = {_normalize_label(rank): rank for rank in PROMOTION_RANK_ORDER}
+    current_rank = normalized_ranks.get(_normalize_label(current_rank), current_rank)
     cur_idx = PROMOTION_RANK_ORDER.index(current_rank) if current_rank in PROMOTION_RANK_ORDER else -1
     target_idx = PROMOTION_RANK_ORDER.index(target_rank)
     if target_idx <= cur_idx:
@@ -2699,7 +2707,7 @@ async def maybe_send_promotion_alert(member: discord.Member):
         return
     embed = discord.Embed(
         title="🌸 Promotion Requirement Met",
-        description=f"{member.mention} has reach the promotion requirements for **{target_rank}**!\n\nPlease review the requirements of ({requirement_text}).",
+        description=f"{member.mention} has reached the promotion requirements for **{target_rank}**!\n\nPlease review: {requirement_text}",
         color=discord.Color.pink(),
         timestamp=utcnow(),
     )
